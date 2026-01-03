@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  bootnode:
+    build: .
+    container_name: bootnode
+    ports:
+      - "5000:5000"
+    environment:
+      - NODE_NAME=bootnode
+    networks:
+      - p2p_network
+
+  peer:
+    build: .
+    # Rimuoviamo container_name perché con lo scale Docker ne creerà molti
+    depends_on:
+      - bootnode
+    environment:
+      - BOOTNODE_URL=http://bootnode:5000
+      # Usiamo l'hostname dinamico di Docker come nome del nodo
+    networks:
+      - p2p_network
+
+networks:
+  p2p_network:
+    driver: bridge
