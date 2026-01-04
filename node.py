@@ -1,348 +1,347 @@
-import base64
+import os, socket, requests, threading, time, hashlib, json, base64, dns.resolver
+from flask import Flask, render_template_string, request, jsonify
+from flask_socketio import SocketIO, emit
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
-import hashlib
-
-import os, socket, requests, threading, random
-from flask import Flask, render_template_string, request, send_from_directory
-from flask_socketio import SocketIO, emit
-
-# --- GENERAZIONE CHIAVI ALL'AVVIO ---
-private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-public_key = private_key.public_key()
 
 app = Flask(__name__)
-socketio = SocketIO(app, cors_allowed_origins="*")
+# Gestione asincrona con eventlet per prestazioni WebSocket migliori
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
 # --- CONFIGURAZIONE ---
 MY_HOSTNAME = socket.gethostname()
-MY_PORT = 5000
-MY_URL = f"http://{MY_HOSTNAME}:{MY_PORT}"
-BOOTNODE_URL = os.getenv("BOOTNODE_URL", None)
+MY_URL = f"http://{MY_HOSTNAME}:5000"
+SERVICE_NAME = os.getenv("SERVICE_NAME", "node")
 
-peers = set()       # I miei vicini diretti
-known_hosts = set() # Tutti gli host di cui ho sentito parlare
-messages = []       # Cache dei messaggi gossip
+peers = set()
+blockchain = []
+mempool = []
+peer_hashes = {}
 
-import time
+# --- CRITTOGRAFIA (Identità del Nodo) ---
+private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+public_key_pem = private_key.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo
+).decode('utf-8')
 
-# --- CONFIGURAZIONE BLOCKCHAIN ---
-DIFFICULTY = 4  # Numero di zeri iniziali richiesti nell'hash (es: 0000...)
-mempool = []    # Messaggi in attesa
-blockchain = [] # Lista dei blocchi confermati
+def sign_message(text):
+    signature = private_key.sign(text.encode(), padding.PKCS1v15(), hashes.SHA256())
+    return base64.b64encode(signature).decode('utf-8')
 
+def verify_signature(text, signature_b64, pub_key_pem):
+    try:
+        pub_key = serialization.load_pem_public_key(pub_key_pem.encode())
+        signature = base64.b64decode(signature_b64)
+        pub_key.verify(signature, text.encode(), padding.PKCS1v15(), hashes.SHA256())
+        return True
+    except: return False
+
+# --- CLASSE BLOCCO ---
 class Block:
-    def __init__(self, index, transactions, previous_hash, nonce=0):
+    def __init__(self, index, transactions, previous_hash, nonce=0, timestamp=None, hash=None):
         self.index = index
-        self.timestamp = time.time()
+        self.timestamp = timestamp or time.time()
         self.transactions = transactions
         self.previous_hash = previous_hash
         self.nonce = nonce
-        self.hash = self.compute_hash()
+        self.hash = hash or self.calculate_hash()
 
-    def compute_hash(self):
-        """Calcola l'hash SHA-256 del contenuto del blocco"""
-        block_string = f"{self.index}{self.timestamp}{self.transactions}{self.previous_hash}{self.nonce}"
-        return hashlib.sha256(block_string.encode()).hexdigest()
+    def calculate_hash(self):
+        content = f"{self.index}{self.timestamp}{json.dumps(self.transactions)}{self.previous_hash}{self.nonce}"
+        return hashlib.sha256(content.encode()).hexdigest()
 
-    def mine(self):
-        """Esegue la Proof of Work"""
-        while not self.hash.startswith('0' * DIFFICULTY):
-            self.nonce += 1
-            self.hash = self.compute_hash()
-        return self
-    
-def mining_loop():
-    global mempool, blockchain
-    print(f"[{MY_HOSTNAME}] Entrato nel mining_loop") # Verifica iniziale
-    while True:
-        if len(mempool) >= 3:  # Minimo 3 messaggi per creare un blocco
-            print(f"[{MY_HOSTNAME}] Inizio mining di un nuovo blocco...")
-            
-            last_hash = blockchain[-1].hash if blockchain else "0"
-            new_block = Block(len(blockchain), list(mempool), last_hash)
-            
-            # La CPU lavora qui (PoW)
-            mined_block = new_block.mine()
-            
-            # Quando trova il blocco, lo aggiunge e svuota la mempool
-            blockchain.append(mined_block)
-            mempool = []
-            
-            print(f"[{MY_HOSTNAME}] Blocco minato! Hash: {mined_block.hash}")
-            
-            # Notifica la dashboard via WebSocket
-            socketio.emit('new_block', {
-                "hash": mined_block.hash,
-                "tx_count": len(mined_block.transactions),
-                "nonce": mined_block.nonce
-            })
-            
-            # In una rete reale, qui dovresti propagare il blocco agli altri peer
-        time.sleep(5)
-
-# Esportiamo la chiave pubblica in formato stringa per inviarla via rete
-def get_public_key_str():
-    pem = public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    return pem.decode('utf-8')
-
-def sign_message(text):
-    """Firma un testo e restituisce la firma in base64"""
-    signature = private_key.sign(
-        text.encode(),
-        padding.PKCS1v15(),
-        hashes.SHA256()
-    )
-    return base64.b64encode(signature).decode('utf-8')
-
-def verify_signature(text, signature_b64, public_key_pem):
-    """Verifica se la firma è valida per quel testo"""
-    try:
-        pub_key = serialization.load_pem_public_key(public_key_pem.encode())
-        signature = base64.b64decode(signature_b64)
-        pub_key.verify(
-            signature,
-            text.encode(),
-            padding.PKCS1v15(),
-            hashes.SHA256()
-        )
-        return True
-    except Exception:
-        return False
-
-# --- LOGICA P2P DECENTRALIZZATA ---
-
+# --- LOGICA DI RETE ---
 def discover_peers():
-    """Fase di Bootstrap e Peer Exchange"""
-    target = BOOTNODE_URL if BOOTNODE_URL else None
-    if target:
-        try:
-            print(f"[{MY_HOSTNAME}] Tentativo di peering con {target}")
-            res = requests.post(f"{target}/register", json={"url": MY_URL}, timeout=5)
-            initial_peers = res.json().get("peers", [])
-            for p in initial_peers:
-                if p != MY_URL:
-                    peers.add(p)
-            
-            # Notifica la dashboard locale
-            socketio.emit('update_data', {'peers': list(peers)})
-        except Exception as e:
-            print(f"Errore discovery: {e}")
-
-def pex_maintenance():
-    """Mantiene la maglia viva scambiando peer ogni 10 secondi"""
     while True:
-        if peers:
-            # Scegli un peer a caso e chiedigli i suoi vicini
-            target = random.choice(list(peers))
-            try:
-                res = requests.get(f"{target}/peers", timeout=2)
-                remote_peers = res.json().get("peers", [])
-                for p in remote_peers:
-                    if p != MY_URL and len(peers) < 5: # Limite di 5 vicini per nodo
-                        peers.add(p)
-                socketio.emit('update_data', {'peers': list(peers)})
-            except:
-                peers.discard(target) # Rimuovi se offline
-        threading.Event().wait(10)
+        try:
+            answers = dns.resolver.resolve(SERVICE_NAME, 'A')
+            found_any = False
+            for ip in answers:
+                url = f"http://{ip.to_text()}:5000"
+                if url != MY_URL and url not in peers:
+                    peers.add(url)
+                    found_any = True
+            if found_any:
+                print(f"[{MY_HOSTNAME}] Peer aggiornati: {list(peers)}")
+        except Exception as e:
+            print(f"[{MY_HOSTNAME}] Ricerca peer in corso...")
+        time.sleep(5) # Riduciamo a 5 secondi per un bootstrap più rapido
 
-# --- ROTTE API ---
+def broadcast(endpoint, data):
+    for p in list(peers):
+        print(f"[{MY_HOSTNAME}] {p}{endpoint} {data}")
+        threading.Thread(target=lambda u=p: requests.post(f"{u}{endpoint}", json=data, timeout=2)).start()
 
-@app.route('/register', methods=['POST'])
-def register():
-    """Un nuovo nodo vuole connettersi a me"""
-    client_url = request.json.get("url")
-    if client_url and client_url != MY_URL:
-        peers.add(client_url)
-        socketio.emit('update_data', {'peers': list(peers)})
-    return {"status": "ok", "peers": list(peers)}
+# --- ROTTE API & WEBSOCKET ---
+@socketio.on('connect')
+def on_connect():
+    # Invia lo stato attuale appena l'utente apre la pagina
+    emit('mempool_update', len(mempool))
+    emit('blockchain_update', len(blockchain))
 
-@app.route('/peers', methods=['GET'])
-def get_peers():
-    """Restituisce la mia lista di vicini (Peer Exchange)"""
-    return {"peers": list(peers)}
-
-# Rotta per la Dashboard (Iniezione di nuovi messaggi)
 @app.route('/inject', methods=['POST'])
 def inject():
-    """Riceve testo dalla UI, firma il messaggio e lo lancia nella mesh"""
     text = request.json.get('text')
-    if not text:
-        return {"status": "error", "message": "Testo vuoto"}, 400
-
-    # Creazione del pacchetto sicuro
     data = {
-        "id": hashlib.sha256(f"{time.time()}{text}{MY_HOSTNAME}".encode()).hexdigest(),
-        "text": text,
-        "signature": sign_message(text),
-        "pub_key": get_public_key_str(),
-        "sender": MY_HOSTNAME
+        "id": hashlib.sha256(f"{time.time()}{text}".encode()).hexdigest(),
+        "text": text, 
+        "signature": sign_message(text), 
+        "pub_key": public_key_pem
     }
-    
-    # Inserisce nella mempool locale e propaga agli altri
-    return process_gossip(data)
+    # Gestisce localmente e poi propaga
+    return handle_gossip_logic(data)
 
-# Rotta P2P (Ricezione dagli altri nodi)
 @app.route('/gossip', methods=['POST'])
-def gossip():
-    """Riceve messaggi già firmati da altri nodi"""
-    data = request.json
-    
-    # VERIFICA CRITTOGRAFICA OBBLIGATORIA
-    if not verify_signature(data.get('text'), data.get('signature'), data.get('pub_key')):
-        print(f"[{MY_HOSTNAME}] Rifiutato messaggio non autorizzato!")
-        return {"status": "error", "message": "Firma non valida"}, 401
+def gossip_api():
+    return handle_gossip_logic(request.json)
 
-    return process_gossip(data)
-
-def process_gossip(data):
-    """Logica comune di archiviazione e propagazione"""
-    msg_id = data['id']
+def handle_gossip_logic(data):
+    global mempool
+    if not verify_signature(data['text'], data['signature'], data['pub_key']):
+        return "Unauthorized", 401
     
-    # Evita duplicati (Mempool e Blockchain)
-    if msg_id not in [m['id'] for m in mempool] and msg_id not in [tx['id'] for b in blockchain for tx in b.transactions]:
+    if data['id'] not in [m['id'] for m in mempool]:
         mempool.append(data)
-        socketio.emit('mempool_update', {"count": len(mempool)})
-        
-        # Propagazione P2P ai vicini della Mesh
-        for p in list(peers):
-            threading.Thread(target=lambda url=p: requests.post(f"{url}/gossip", json=data, timeout=2)).start()
-        
-        return {"status": "ok", "id": msg_id}, 200
+        # PUSH WEBSOCKET: Aggiorna tutti i client connessi
+        socketio.emit('mempool_update', len(mempool))
+        broadcast('/gossip', data)
+    return "OK", 200
+
+@app.route('/block', methods=['POST'])
+def handle_block():
+    data = request.json
+    new_block = Block(**data)
+    if not blockchain or (new_block.index == len(blockchain) and new_block.previous_hash == blockchain[-1].hash):
+        if new_block.hash.startswith('0000'):
+            blockchain.append(new_block)
+            # Svuota mempool dai messaggi inclusi nel blocco
+            global mempool
+            mined_ids = [tx['id'] for tx in new_block.transactions]
+            mempool = [m for m in mempool if m['id'] not in mined_ids]
+            
+            # AGGIORNAMENTO UI
+            socketio.emit('mempool_update', len(mempool))
+            socketio.emit('blockchain_update', len(blockchain))
+            socketio.emit('new_block_event', vars(new_block))
+            
+            broadcast('/block', vars(new_block))
+    return "OK", 200
+
+@app.route('/heartbeat_recv', methods=['POST'])
+def heartbeat_recv():
+    data = request.json
+    node_id = data['node']
+    last_hash = data.get('last_hash', "N/A")
     
-    return {"status": "already_known"}, 200
+    # Memorizziamo l'ultimo hash dichiarato da questo peer
+    peer_hashes[node_id] = last_hash
+    
+    # Calcoliamo le statistiche di consenso
+    total_nodes = len(peer_hashes) + 1 # Peer + Me stesso
+    all_hashes = list(peer_hashes.values()) + [blockchain[-1].hash if blockchain else "0"]
+    
+    # Troviamo l'hash più comune (il consenso)
+    from collections import Counter
+    hash_counts = Counter(all_hashes)
+    most_common_hash, count = hash_counts.most_common(1)[0]
+    
+    consensus_percentage = (count / total_nodes) * 100
+    
+    # Inviamo il dato aggiornato alla dashboard
+    socketio.emit('consensus_update', {
+        'percentage': consensus_percentage,
+        'hash': most_common_hash,
+        'nodes_online': total_nodes
+    })
+    return "OK", 200
 
-# --- DASHBOARD REAL-TIME ---
+def send_heartbeat_to_peer(peer_url, data):
+    """Esegue la richiesta in un thread separato per non bloccare il loop"""
+    try:
+        # Aumentiamo leggermente il timeout di connessione (connect), 
+        # ma manteniamo basso quello di lettura (read)
+        requests.post(f"{peer_url}/heartbeat_recv", json=data, timeout=(0.5, 1.5))
+    except requests.exceptions.RequestException:
+        # Ignoriamo silenziosamente i timeout dei peer (normale in P2P)
+        pass
 
-@app.route('/')
-def index():
-    return render_template_string(HTML_DASHBOARD, name=MY_HOSTNAME)
+def heartbeat():
+    while True:
+        my_status = {
+            "node": MY_HOSTNAME,
+            "last_hash": blockchain[-1].hash if blockchain else "0",
+            "height": len(blockchain)
+        }
+        
+        # Aggiorna UI locale
+        handle_heartbeat_internal(my_status)
+        
+        # Invia ai peer in modo ASINCRONO
+        for p_url in list(peers):
+            # Creiamo un micro-thread per ogni peer
+            threading.Thread(target=send_heartbeat_to_peer, args=(p_url, my_status), daemon=True).start()
+        
+        # Usa socketio.sleep invece di time.sleep per compatibilità con eventlet
+        socketio.sleep(5)
 
-@socketio.on('connect')
-def handle_connect():
-    emit('update_data', {'peers': list(peers)})
+def handle_heartbeat_internal(data):
+    """Logica comune per processare i dati heartbeat e inviarli via WebSocket"""
+    node_id = data['node']
+    peer_hashes[node_id] = data['last_hash']
+    
+    # Calcolo Consenso
+    all_nodes_hashes = list(peer_hashes.values())
+    if not all_nodes_hashes: return
 
-# --- HTML DASHBOARD (Versione corretta con Vis.js) ---
-HTML_DASHBOARD = """
+    total_nodes = len(all_nodes_hashes)
+    from collections import Counter
+    counts = Counter(all_nodes_hashes)
+    most_common_hash, count = counts.most_common(1)[0]
+    
+    consensus_data = {
+        'percentage': (count / total_nodes) * 100,
+        'hash': most_common_hash,
+        'nodes_online': total_nodes
+    }
+    socketio.emit('consensus_update', consensus_data)
+
+# --- MINING LOOP ---
+def mining_loop():
+    while True:
+        if len(mempool) >= 2:
+            prev_hash = blockchain[-1].hash if blockchain else "0"
+            b = Block(len(blockchain), list(mempool[:2]), prev_hash)
+            while not b.hash.startswith('0000'):
+                b.nonce += 1
+                b.hash = b.calculate_hash()
+            requests.post(f"{MY_URL}/block", json=vars(b))
+            print(f"{MY_URL}/block")
+        time.sleep(2)
+
+# --- DASHBOARD HTML ---
+HTML_DASH = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>P2P Mesh Monitor</title>
+    <title>P2P Mesh Node</title>
     <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
-    <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
     <style>
-        body { font-family: sans-serif; background: #121212; color: white; margin: 0; }
-        #network-map { width: 100%; height: 60vh; background: #000; }
-        .info { padding: 20px; background: #222; border-top: 2px solid #444; }
-        #log { height: 100px; overflow-y: auto; background: #111; padding: 10px; font-family: monospace; color: #00ff00; }
+        body { font-family: 'Segoe UI', Tahoma, sans-serif; background: #0f0f0f; color: #00ff00; padding: 40px; }
+        .stats-container { display: flex; gap: 20px; margin-bottom: 20px; }
+        .stat-card { background: #1a1a1a; border: 2px solid #333; padding: 20px; border-radius: 8px; flex: 1; text-align: center; }
+        .stat-value { font-size: 2.5em; font-weight: bold; color: #fff; display: block; }
+        #log { background: #000; border: 1px solid #333; height: 200px; overflow-y: auto; padding: 10px; font-family: monospace; border-radius: 8px; }
+        input { background: #111; border: 1px solid #00ff00; color: #00ff00; padding: 15px; width: 80%; border-radius: 4px; }
+        button { background: #00ff00; color: #000; border: none; padding: 15px 30px; font-weight: bold; cursor: pointer; border-radius: 4px; }
+        button:hover { background: #00cc00; }
+        .tx-msg { border-bottom: 1px solid #222; padding: 5px; color: #888; }
     </style>
 </head>
 <body>
-    <div id="network-map"></div>
-    <div class="info">
-        <h3>Node: {{ name }} | Connections: <span id="count">0</span></h3>
-        <div id="log"></div>
-        <input id="text" placeholder="Invia messaggio alla maglia..." style="padding:10px; width:300px;">
-        <button onclick="sendMessage()">Invia Gossip</button>
+    <h1>🛰️ P2P MESH NODE: {{ name }}</h1>
+    
+    <div class="stats-container">
+        <div class="stat-card">
+            <span class="stat-value" id="mem-val">0</span>
+            MEMPOOL (In attesa)
+        </div>
+        <div class="stat-card">
+            <span class="stat-value" id="bc-val">0</span>
+            BLOCKCHAIN (Altezza)
+        </div>
     </div>
 
-    <div class="grid">
-        <div class="card">
-            <h3>Mempool (In attesa): <span id="mem-count">0</span></h3>
-            <div id="mempool-list"></div>
+    <div id="log"></div>
+
+    <div style="margin-top: 30px;">
+        <input id="in" placeholder="Scrivi un messaggio gossip...">
+        <button onclick="send()">INVIA</button>
+    </div>
+
+    <div class="card" style="margin-bottom: 20px;">
+        <div style="display: flex; justify-content: space-between; margin-bottom: 5px;">
+            <span>Consenso della Rete</span>
+            <span id="consensus-text">In attesa di dati...</span>
         </div>
-        <div class="card">
-            <h3>Blockchain (Blocchi Confermati)</h3>
-            <div id="blockchain-log" style="font-family: monospace; font-size: 0.8em; color: #ffcc00;"></div>
+        <div style="background: #333; height: 20px; border-radius: 10px; overflow: hidden;">
+            <div id="consensus-bar" style="width: 0%; height: 100%; background: #00ff00; transition: width 0.5s, background 0.5s;"></div>
         </div>
+        <small id="consensus-hash" style="color: #666; font-size: 0.7em; word-break: break-all;"></small>
     </div>
 
     <script>
-        var nodes, edges, network;
         var socket = io();
 
-        window.onload = function() {
-            nodes = new vis.DataSet([]);
-            edges = new vis.DataSet([]);
-            var container = document.getElementById('network-map');
-            network = new vis.Network(container, {nodes: nodes, edges: edges}, {
-                nodes: { shape: 'dot', size: 15, font: {color:'#fff'} },
-                physics: { stabilization: true }
-            });
+        socket.on('mempool_update', function(count) {
+            document.getElementById('mem-val').innerText = count;
+        });
 
-            socket.on('update_data', function(msg) {
-                document.getElementById('count').innerText = msg.peers.length;
-                // Aggiungi me stesso
-                if(!nodes.get('me')) nodes.add({id: 'me', label: 'IO', color: '#ff4444'});
-                
-                msg.peers.forEach(p => {
-                    let id = p.replace('http://', '');
-                    if(!nodes.get(id)) {
-                        nodes.add({id: id, label: id});
-                        edges.add({from: 'me', to: id});
-                    }
-                });
-            });
+        socket.on('blockchain_update', function(count) {
+            document.getElementById('bc-val').innerText = count;
+        });
 
-            socket.on('new_message', function(msg) {
-                const log = document.getElementById('log');
-                log.innerHTML += `<div>> ${msg.text}</div>`;
-                log.scrollTop = log.scrollHeight;
-            });
-        };
+        socket.on('new_block_event', function(block) {
+            const log = document.getElementById('log');
+            log.innerHTML = `<div style="color: #fff;">📦 Blocco #${block.index} minato! Hash: ${block.hash.substring(0,16)}...</div>` + log.innerHTML;
+        });
 
-        function sendMessage() {
-            const input = document.getElementById('text');
-            const val = input.value;
-            if(!val) return;
-
-            console.log("Iniezione messaggio sicuro...");
+        socket.on('consensus_update', function(data) {
+            console.log("Dati consenso ricevuti:", data);
+            const bar = document.getElementById('consensus-bar');
+            const text = document.getElementById('consensus-text');
+            const hash = document.getElementById('consensus-hash');
             
+            const percent = Math.round(data.percentage);
+            bar.style.width = percent + '%';
+            text.innerText = `${percent}% (${data.nodes_online} nodi rilevati)`;
+            hash.innerText = `Hash di Consenso: ${data.hash}`;
+            
+            // Cambia colore in base al consenso
+            if (percent < 51) {
+                bar.style.background = '#ff4444'; // Pericolo: Nessun consenso chiaro
+            } else if (percent < 100) {
+                bar.style.background = '#ffbb33'; // Attenzione: Alcuni nodi sono fuori sincro
+            } else {
+                bar.style.background = '#00ff00'; // Ottimo: Tutti i nodi sono d'accordo
+            }
+        });
+
+        socket.on('connect', () => console.log("Connesso al WebSocket del nodo!"));
+
+        function send() {
+            const el = document.getElementById('in');
             fetch('/inject', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ text: val }) // Inviamo solo il testo, il nodo metterà la firma
-            })
-            .then(response => {
-                if(response.status === 401) alert("Errore: Firma rifiutata!");
-                return response.json();
-            })
-            .then(data => {
-                console.log("Risposta server:", data);
-                input.value = '';
-            })
-            .catch(err => console.error("Errore di rete:", err));
+                body: JSON.stringify({text: el.value})
+            });
+            el.value = '';
         }
-    </script>
-
-    <script>
-        socket.on('mempool_update', function(data) {
-            document.getElementById('mem-count').innerText = data.count;
-        });
-
-        socket.on('new_block', function(block) {
-            const bLog = document.getElementById('blockchain-log');
-            bLog.innerHTML = `<div>📦 Blocco #${nodes.get('me') ? 'Mined' : 'Recv'}<br>
-                            Hash: ${block.hash.substr(0,15)}...<br>
-                            Nonce: ${block.nonce}<br>
-                            Transazioni: ${block.tx_count}</div><hr>` + bLog.innerHTML;
-        });
     </script>
 </body>
 </html>
 """
 
+@app.route('/')
+def index():
+    return render_template_string(HTML_DASH, name=MY_HOSTNAME)
+
 if __name__ == '__main__':
-    threading.Thread(target=discover_peers, daemon=True).start()
-    threading.Thread(target=pex_maintenance, daemon=True).start()
+    print(" [SISTEMA] Avvio nodo in corso...")
+    
+    # Thread Discovery
+    t1 = threading.Thread(target=discover_peers, daemon=True)
+    t1.start()
+    print(" [SISTEMA] Thread Discovery lanciato.")
 
-    # IMPORTANTE: Avvio del loop di mining
-    mining_thread = threading.Thread(target=mining_loop, daemon=True)
-    mining_thread.start()
-    print(f"[{MY_HOSTNAME}] Mining thread avviato correttamente.")
+    # Thread Mining
+    t2 = threading.Thread(target=mining_loop, daemon=True)
+    t2.start()
+    print(" [SISTEMA] Thread Mining lanciato.")
 
-    # Avvio del server (questo blocco è bloccante, quindi i thread sopra devono essere daemon)
-    socketio.run(app, host='0.0.0.0', port=MY_PORT, allow_unsafe_werkzeug=True)
+    socketio.start_background_task(heartbeat)
+    print(" [SISTEMA] Thread Heartbeat lanciato.")
+
+    # Avvio Server
+    print(f" [SISTEMA] Server in ascolto su {MY_URL}", flush=True)
+    socketio.run(app, host='0.0.0.0', port=5000, allow_unsafe_werkzeug=True)

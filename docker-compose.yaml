@@ -1,27 +1,29 @@
 version: '3.8'
 
 services:
-  bootnode:
-    build: .
-    container_name: bootnode
+  # L'Entry Point: Bilancia il traffico tra tutti i nodi disponibili
+  nginx:
+    image: nginx:latest
+    container_name: entry_point
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "5000:5000"
-    environment:
-      - NODE_NAME=bootnode
-    networks:
-      - p2p_network
-
-  peer:
-    build: .
-    # Rimuoviamo container_name perché con lo scale Docker ne creerà molti
+      - "80:80"
     depends_on:
-      - bootnode
-    environment:
-      - BOOTNODE_URL=http://bootnode:5000
-      # Usiamo l'hostname dinamico di Docker come nome del nodo
+      - node
     networks:
-      - p2p_network
+      - p2p_mesh
+
+  # I Nodi: Tutti identici. Si auto-scoprono tramite il nome del servizio
+  node:
+    build: .
+    scale: 4
+    environment:
+      - PYTHONUNBUFFERED=1
+      - SERVICE_NAME=node  # Nome del servizio per la scoperta peer
+    networks:
+      - p2p_mesh
 
 networks:
-  p2p_network:
+  p2p_mesh:
     driver: bridge
